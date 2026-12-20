@@ -1,0 +1,299 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Banking onboarding fast POC. Synthetic data only. Deploys S3, DynamoDB,
+  Lambda functions, Step Functions, API Gateway, IAM, and CloudWatch logs.
+  Optional Bedrock Agent invocation is supported with existing agent ID/alias.
+Parameters:
+  AgentId:
+    Type: String
+    Default: ''
+    Description: Existing Bedrock Agent ID; blank uses deterministic mock KYC
+  AgentAliasId:
+    Type: String
+    Default: ''
+    Description: Existing Bedrock Agent alias ID
+  AgentRegion:
+    Type: String
+    Default: ap-south-1
+  RetentionDays:
+    Type: Number
+    Default: 7
+Resources:
+  Documents:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Status: Enabled
+            ExpirationInDays: 7
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [PUT]
+            AllowedOrigins: ['*']
+            AllowedHeaders: ['*']
+            MaxAge: 300
+  Applications:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: applicationId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: applicationId, KeyType: HASH }
+      SSESpecification: { SSEEnabled: true }
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: POCAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub '${Documents.Arn}/*'
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem]
+                Resource: !GetAtt Applications.Arn
+              - Effect: Allow
+                Action: [textract:AnalyzeDocument, textract:DetectDocumentText]
+                Resource: '*'
+              - Effect: Allow
+                Action: [bedrock:InvokeAgent]
+                Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AgentRegion}:${AWS::AccountId}:agent-alias/*'
+              - Effect: Allow
+                Action: [states:StartExecution]
+                Resource: !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:banking-onboarding-*'
+  DocumentFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      MemorySize: 256
+      Role: !GetAtt FunctionRole.Arn
+      Environment:
+        Variables: { BUCKET: !Ref Documents }
+      Code:
+        ZipFile: |
+          import os, boto3
+          textract = boto3.client('textract')
+          def handler(event, context):
+              key = event['documentKey']
+              response = textract.detect_document_text(Document={'S3Object': {'Bucket': os.environ['BUCKET'], 'Name': key}})
+              lines = [b['Text'] for b in response.get('Blocks', []) if b['BlockType'] == 'LINE']
+              if not lines:
+                  raise ValueError('No text extracted; resubmit document')
+              return {**event, 'extractedText': ' '.join(lines)[:3000], 'lineCount': len(lines)}
+  ValidationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 15
+      Role: !GetAtt FunctionRole.Arn
+      Code:
+        ZipFile: |
+          def handler(event, context):
+              name = event.get('customerName', '').strip()
+              text = event.get('extractedText', '')
+              matched = bool(name) and name.casefold() in text.casefold()
+              return {**event, 'validationStatus': 'MATCH' if matched else 'REVIEW_REQUIRED'}
+  KYCFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 45
+      Role: !GetAtt FunctionRole.Arn
+      Environment:
+        Variables:
+          AGENT_ID: !Ref AgentId
+          AGENT_ALIAS_ID: !Ref AgentAliasId
+          AGENT_REGION: !Ref AgentRegion
+      Code:
+        ZipFile: |
+          import os, boto3
+          def handler(event, context):
+              ref = event.get('customerReference', 'CUST001')
+              agent_id = os.environ.get('AGENT_ID', '')
+              alias_id = os.environ.get('AGENT_ALIAS_ID', '')
+              if agent_id and alias_id:
+                  client = boto3.client('bedrock-agent-runtime', region_name=os.environ['AGENT_REGION'])
+                  prompt = 'Use your KYC verification action to check synthetic customer reference ' + ref + '. Return PASS, REVIEW or FAIL with reason. Do not approve onboarding.'
+                  response = client.invoke_agent(agentId=agent_id, agentAliasId=alias_id, sessionId=event['applicationId'], inputText=prompt)
+                  output = ''.join(chunk['chunk']['bytes'].decode('utf-8') for chunk in response['completion'] if 'chunk' in chunk)
+                  return {**event, 'kycMode': 'BEDROCK_AGENT', 'kycFinding': output[:2000], 'kycStatus': 'REVIEW_REQUIRED'}
+              status = {'CUST001': 'PASS', 'CUST002': 'REVIEW', 'CUST003': 'FAIL'}.get(ref, 'REVIEW')
+              return {**event, 'kycMode': 'MOCK_ONLY', 'kycFinding': 'Synthetic KYC response', 'kycStatus': status}
+  PersistFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 15
+      Role: !GetAtt FunctionRole.Arn
+      Environment:
+        Variables: { TABLE: !Ref Applications }
+      Code:
+        ZipFile: |
+          import os, boto3
+          from datetime import datetime, timezone
+          table = boto3.resource('dynamodb').Table(os.environ['TABLE'])
+          def handler(event, context):
+              status = 'PENDING_HUMAN_REVIEW'
+              table.update_item(Key={'applicationId': event['applicationId']}, UpdateExpression='SET onboardingStatus=:s, validationStatus=:v, kycStatus=:k, updatedAt=:t', ExpressionAttributeValues={':s': status, ':v': event.get('validationStatus', 'UNKNOWN'), ':k': event.get('kycStatus', 'UNKNOWN'), ':t': datetime.now(timezone.utc).isoformat()})
+              return {'applicationId': event['applicationId'], 'onboardingStatus': status, 'validationStatus': event.get('validationStatus'), 'kycStatus': event.get('kycStatus'), 'kycMode': event.get('kycMode')}
+  StateRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: states.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokePOCFunctions
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !GetAtt DocumentFunction.Arn
+                  - !GetAtt ValidationFunction.Arn
+                  - !GetAtt KYCFunction.Arn
+                  - !GetAtt PersistFunction.Arn
+  Workflow:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub 'banking-onboarding-${AWS::StackName}'
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt StateRole.Arn
+      DefinitionString: !Sub |
+        {
+          "StartAt":"ExtractDocument",
+          "States":{
+            "ExtractDocument":{"Type":"Task","Resource":"${DocumentFunction.Arn}","Retry":[{"ErrorEquals":["States.TaskFailed"],"IntervalSeconds":2,"MaxAttempts":2,"BackoffRate":2}],"Next":"ValidateDocument"},
+            "ValidateDocument":{"Type":"Task","Resource":"${ValidationFunction.Arn}","Next":"KYCAssessment"},
+            "KYCAssessment":{"Type":"Task","Resource":"${KYCFunction.Arn}","Next":"PersistPendingReview"},
+            "PersistPendingReview":{"Type":"Task","Resource":"${PersistFunction.Arn}","End":true}
+          }
+        }
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 15
+      Role: !GetAtt FunctionRole.Arn
+      Environment:
+        Variables:
+          BUCKET: !Ref Documents
+          TABLE: !Ref Applications
+          WORKFLOW: !Ref Workflow
+      Code:
+        ZipFile: |
+          import json, os, uuid, boto3
+          s3 = boto3.client('s3')
+          table = boto3.resource('dynamodb').Table(os.environ['TABLE'])
+          sfn = boto3.client('stepfunctions')
+          def reply(code, obj):
+              return {'statusCode': code, 'headers': {'Content-Type':'application/json','Access-Control-Allow-Origin':'*'}, 'body': json.dumps(obj)}
+          def handler(event, context):
+              try:
+                  method = event.get('requestContext', {}).get('http', {}).get('method', 'POST')
+                  path = event.get('rawPath', '/')
+                  body = json.loads(event.get('body') or '{}')
+                  if method == 'POST' and path.endswith('/applications'):
+                      name = str(body.get('customerName', '')).strip()
+                      if not name: return reply(400, {'error': 'customerName required'})
+                      app = str(uuid.uuid4())
+                      key = 'applications/' + app + '/identity.png'
+                      table.put_item(Item={'applicationId':app,'customerName':name,'onboardingStatus':'AWAITING_UPLOAD'})
+                      url = s3.generate_presigned_url('put_object', Params={'Bucket':os.environ['BUCKET'],'Key':key,'ContentType':'image/png'}, ExpiresIn=600)
+                      return reply(201, {'applicationId':app,'documentKey':key,'uploadUrl':url,'uploadContentType':'image/png'})
+                  if method == 'POST' and path.endswith('/start'):
+                      app = str(body['applicationId'])
+                      record = table.get_item(Key={'applicationId':app}).get('Item')
+                      if not record: return reply(404, {'error':'Unknown application'})
+                      key = 'applications/' + app + '/identity.png'
+                      s3.head_object(Bucket=os.environ['BUCKET'], Key=key)
+                      inp = {'applicationId':app,'customerName':record['customerName'],'customerReference':str(body.get('customerReference','CUST001')),'documentKey':key}
+                      execution = sfn.start_execution(stateMachineArn=os.environ['WORKFLOW'],input=json.dumps(inp))
+                      return reply(202, {'executionArn':execution['executionArn'],'applicationId':app})
+                  if method == 'GET' and '/applications/' in path:
+                      app = path.rsplit('/',1)[-1]
+                      item = table.get_item(Key={'applicationId':app}).get('Item')
+                      return reply(200 if item else 404, item or {'error':'Not found'})
+                  return reply(404, {'error':'Unknown route'})
+              except Exception as exc:
+                  print('Request failed:',type(exc).__name__,str(exc))
+                  return reply(400, {'error':type(exc).__name__,'detail':str(exc)[:200]})
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub 'banking-onboarding-${AWS::StackName}'
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: ['*']
+        AllowMethods: [GET, POST, OPTIONS]
+        AllowHeaders: [content-type]
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ApiFunction.Arn
+      PayloadFormatVersion: '2.0'
+  RouteCreate:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: { ApiId: !Ref HttpApi, RouteKey: 'POST /applications', Target: !Sub 'integrations/${Integration}' }
+  RouteStart:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: { ApiId: !Ref HttpApi, RouteKey: 'POST /start', Target: !Sub 'integrations/${Integration}' }
+  RouteStatus:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: { ApiId: !Ref HttpApi, RouteKey: 'GET /applications/{id}', Target: !Sub 'integrations/${Integration}' }
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties: { ApiId: !Ref HttpApi, StageName: '$default', AutoDeploy: true }
+  ApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ApiFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*'
+Outputs:
+  ApiUrl:
+    Value: !GetAtt HttpApi.ApiEndpoint
+  DocumentsBucket:
+    Value: !Ref Documents
+  ApplicationsTable:
+    Value: !Ref Applications
+  StateMachineArn:
+    Value: !Ref Workflow
+  KYCFunctionArn:
+    Value: !GetAtt KYCFunction.Arn
+  ApiFunctionArn:
+    Value: !GetAtt ApiFunction.Arn
